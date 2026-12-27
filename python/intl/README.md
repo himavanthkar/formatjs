@@ -36,8 +36,19 @@ assert intl.format_message(created, values={"value": date(2024, 1, 2)}) == "Crea
 Use the `Intl` instance negotiated for the current request. Generated IDs are
 locale-independent. `on_error` receives recovered missing-translation and
 formatting errors while `format_message` continues through FormatJS fallback.
-Datetime fields are formatted as supplied; convert timezone-aware values before
-formatting when another presentation timezone is required.
+
+Message arguments use the same formatters as the methods below, so
+`{v, number, ::currency/USD}` matches `format_number` with those options.
+Timezone-aware datetimes convert to the instance's `time_zone`:
+
+```python
+from datetime import datetime, timezone
+
+intl = Intl(["en-US"], "en-US", {"en-US": {}}, time_zone="America/New_York")
+starts = define_message(default_message="Starts {value, time, ::HHmm}")
+value = datetime(2024, 1, 2, 15, 30, tzinfo=timezone.utc)
+assert intl.format_message(starts, values={"value": value}) == "Starts 10:30"
+```
 
 ## Formatting values
 
@@ -65,11 +76,14 @@ intl.format_duration(timedelta(hours=1, minutes=30), style="short")  # "1 hr, 30
 intl.format_duration_to_parts({"hours": 1, "minutes": 30}, style="short")
 ```
 
-In these date and time formatters, a `date` or naive `datetime` has no time zone,
-so it formats with the fields it holds whatever the `time_zone`. Timezone-aware
-datetimes and epoch milliseconds are instants and convert to the formatter's
-`time_zone`. Asking a `date` for only time fields raises `ValueError`, and both
-ends of a range must be the same kind: `date`, naive `datetime`, or instant.
+In these formatters and in `format_message`, a `date` or naive `datetime` has no
+time zone, so it formats with the fields it holds whatever the `time_zone`.
+Timezone-aware datetimes and epoch milliseconds are instants and convert to the
+instance's `time_zone`, or the host's when it is not set.
+
+Asking a `date` for only time fields raises `ValueError`; in a message, a time
+argument shows a `date` as midnight. Both ends of a range must be the same kind:
+`date`, naive `datetime`, or instant.
 
 ## Reusing catalogs
 

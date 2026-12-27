@@ -1,5 +1,5 @@
 use formatjs_intl_datetimeformat::{
-    DateTimeFormat, DateTimeValue, Runtime as DateTimeRuntime,
+    DateTimeFormat, DateTimeValue, Error as DateTimeError, Runtime as DateTimeRuntime,
     fields::{Components, FractionalDigits, NumericWidth, TextWidth, Width, ZoneWidth},
     registry::ResolutionOptions as DateTimeResolutionOptions,
     selection::{Kind as TemporalKind, Options as DateTimeSelectionOptions},
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-fn number_registry() -> &'static NumberFormatRegistry {
+pub(crate) fn number_registry() -> &'static NumberFormatRegistry {
     static REGISTRY: OnceLock<NumberFormatRegistry> = OnceLock::new();
     REGISTRY.get_or_init(NumberFormatRegistry::with_compiled_data)
 }
@@ -41,7 +41,7 @@ fn relative_time_registry() -> &'static RelativeTimeFormatRegistry {
     REGISTRY.get_or_init(RelativeTimeFormatRegistry::with_compiled_data)
 }
 
-fn plural_registry() -> &'static PluralRulesRegistry {
+pub(crate) fn plural_registry() -> &'static PluralRulesRegistry {
     static REGISTRY: OnceLock<PluralRulesRegistry> = OnceLock::new();
     REGISTRY.get_or_init(PluralRulesRegistry::with_compiled_data)
 }
@@ -79,6 +79,24 @@ fn to_py<T: Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<PyAny>> {
     pythonize(py, value).map(Bound::unbind).map_err(value_err)
 }
 
+pub(crate) fn number_string(number: f64) -> String {
+    if number.is_nan() {
+        return "NaN".to_owned();
+    }
+    if number.is_infinite() {
+        return if number.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }
+        .to_owned();
+    }
+    if number == 0.0 && number.is_sign_negative() {
+        return "-0".to_owned();
+    }
+    number.to_string()
+}
+
 fn number_string_from_python(value: &Bound<'_, PyAny>) -> PyResult<String> {
     if value.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(
@@ -89,22 +107,7 @@ fn number_string_from_python(value: &Bound<'_, PyAny>) -> PyResult<String> {
         return Ok(value.str()?.to_str()?.to_owned());
     }
     if value.is_instance_of::<PyFloat>() {
-        let number = value.extract::<f64>()?;
-        if number.is_nan() {
-            return Ok("NaN".to_owned());
-        }
-        if number.is_infinite() {
-            return Ok(if number.is_sign_negative() {
-                "-Infinity"
-            } else {
-                "Infinity"
-            }
-            .to_owned());
-        }
-        if number == 0.0 && number.is_sign_negative() {
-            return Ok("-0".to_owned());
-        }
-        return Ok(number.to_string());
+        return Ok(number_string(value.extract()?));
     }
     if value.is_instance_of::<PyString>() {
         return value.extract::<String>();
@@ -126,7 +129,7 @@ fn f64_from_python(value: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
 }
 
 // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let adjusted_year = year - i64::from(month <= 2);
     let era = adjusted_year.div_euclid(400);
     let yoe = adjusted_year - era * 400;
@@ -143,7 +146,11 @@ fn days_from_python_date(value: &Bound<'_, PyAny>) -> PyResult<i64> {
     ))
 }
 
-fn plain_value(kind: TemporalKind, days: i64, nanoseconds_of_day: i128) -> DateTimeValue {
+pub(crate) fn plain_value(
+    kind: TemporalKind,
+    days: i64,
+    nanoseconds_of_day: i128,
+) -> DateTimeValue {
     DateTimeValue::Temporal {
         kind,
         calendar: None,
@@ -151,15 +158,22 @@ fn plain_value(kind: TemporalKind, days: i64, nanoseconds_of_day: i128) -> DateT
     }
 }
 
+pub(crate) fn aware_epoch_milliseconds(value: &Bound<'_, PyDateTime>) -> PyResult<Option<f64>> {
+    // Python treats a datetime as naive when utcoffset() is None, even with tzinfo set.
+    if value.call_method0("utcoffset")?.is_none() {
+        return Ok(None);
+    }
+    let seconds = value.call_method0("timestamp")?.extract::<f64>()?;
+    Ok(Some(seconds * 1_000.0))
+}
+
 // Aware datetimes and epoch numbers are instants, shown in the formatter's zone.
 // Plain dates and naive datetimes have no zone, so their fields must not shift.
 fn datetime_value_from_python(value: &Bound<'_, PyAny>) -> PyResult<DateTimeValue> {
     // datetime subclasses date, so it has to be checked first.
     if let Ok(dt) = value.cast::<PyDateTime>() {
-        // Python treats a datetime as naive when utcoffset() is None, even with tzinfo set.
-        if !dt.call_method0("utcoffset")?.is_none() {
-            let seconds = dt.call_method0("timestamp")?.extract::<f64>()?;
-            return Ok(DateTimeValue::Number(seconds * 1_000.0));
+        if let Some(epoch_milliseconds) = aware_epoch_milliseconds(dt)? {
+            return Ok(DateTimeValue::Number(epoch_milliseconds));
         }
         let hour = dt.getattr("hour")?.extract::<i128>()?;
         let minute = dt.getattr("minute")?.extract::<i128>()?;
@@ -193,7 +207,7 @@ fn datetime_value_from_python(value: &Bound<'_, PyAny>) -> PyResult<DateTimeValu
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-struct PyDateTimeOptions {
+pub(crate) struct PyDateTimeOptions {
     calendar: Option<String>,
     numbering_system: Option<String>,
     time_zone: Option<String>,
@@ -231,7 +245,16 @@ fn build_datetime_formatter(
     options: Option<&Bound<'_, PyDict>>,
     default_to_time: bool,
 ) -> PyResult<DateTimeFormat> {
-    let mut parsed: PyDateTimeOptions = depythonize_options(options)?;
+    let parsed = depythonize_options(options)?;
+    create_datetime_formatter(locale, default_time_zone, parsed, default_to_time).map_err(value_err)
+}
+
+pub(crate) fn create_datetime_formatter(
+    locale: &str,
+    default_time_zone: Option<&str>,
+    mut parsed: PyDateTimeOptions,
+    default_to_time: bool,
+) -> Result<DateTimeFormat, DateTimeError> {
     if default_to_time
         && parsed.hour.is_none()
         && parsed.minute.is_none()
@@ -293,16 +316,10 @@ fn build_datetime_formatter(
 
     DATETIME_RUNTIME.with(|runtime| {
         let construction = runtime.begin();
-        let resolution = construction
-            .resolve(&[locale.to_owned()], &resolution_options)
-            .map_err(value_err)?;
-        let zone = construction
-            .time_zone(effective_time_zone)
-            .map_err(value_err)?;
-        let snapshot = construction
-            .capture(resolution, components)
-            .map_err(value_err)?;
-        let configuration = snapshot.select(&selection_options).map_err(value_err)?;
+        let resolution = construction.resolve(&[locale.to_owned()], &resolution_options)?;
+        let zone = construction.time_zone(effective_time_zone)?;
+        let snapshot = construction.capture(resolution, components)?;
+        let configuration = snapshot.select(&selection_options)?;
         Ok(construction.finish(configuration, zone))
     })
 }
