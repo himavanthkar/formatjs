@@ -1,12 +1,13 @@
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Literal, NotRequired, TypedDict
 
 MessageValue = str | bool | int | float | date | datetime | None
 DateTimeInput = date | datetime | int | float
-NumberInput = int | float | str
+NumberInput = int | float | str | Decimal
 
 class DurationDict(TypedDict, total=False):
     years: int | float
